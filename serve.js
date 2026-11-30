@@ -26,8 +26,29 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
-const { execFile } = require('child_process');
+const { execFile, execFileSync } = require('child_process');
 const root = process.cwd();
+
+/* Git может быть установлен, но не попасть в PATH (частая причина
+   «spawn git ENOENT» на свежей машине). Проверяем PATH, затем стандартные места. */
+var gitCmd = null;
+(function findGit() {
+  function works(cmd) {
+    try { execFileSync(cmd, ['--version'], { windowsHide: true, stdio: 'ignore' }); return true; }
+    catch (e) { return false; }
+  }
+  if (works('git')) { gitCmd = 'git'; return; }
+  var pf = process.env['ProgramFiles'] || process.env['ProgramW6432'] || 'C:\\Program Files';
+  var pf86 = process.env['ProgramFiles(x86)'] || pf;
+  [
+    path.join(pf, 'Git', 'cmd', 'git.exe'),
+    path.join(pf86, 'Git', 'cmd', 'git.exe'),
+    path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Git', 'cmd', 'git.exe'),
+    path.join(pf, 'Git', 'bin', 'git.exe')
+  ].forEach(function (p) {
+    if (!gitCmd && fs.existsSync(p) && works(p)) gitCmd = p;
+  });
+})();
 
 let dir = root;
 let port = 8080;
@@ -57,14 +78,20 @@ const MIME = {
 const CAN_PUBLISH = publishOn && path.resolve(dir) === path.resolve(root) &&
   fs.existsSync(path.join(root, '.git')) && fs.existsSync(path.join(root, 'src'));
 const PUBLISH_LIMIT = 96 * 1024 * 1024; /* копия книги с base64-картинками */
-/* Файлы издания, которые пересобираются из src/: их и коммитим. */
+/* Файлы издания, которые пересобираются из src/: их и коммитим.
+   Английской версии может не быть — git отказывается добавлять pathspec,
+   которого нет в дереве, поэтому список проверяем по факту. */
 const PUBLISH_PATHS = ['src/book.json', 'src/book.en.json', 'book.json', 'book.en.json', 'book-data.js', 'images'];
+
+function trackedPaths() {
+  return PUBLISH_PATHS.filter(function (p) { return fs.existsSync(path.join(root, p)); });
+}
 
 let publishing = false;
 
 function git(args) {
   return new Promise(function (resolve, reject) {
-    execFile('git', args, { cwd: root, maxBuffer: 8 * 1024 * 1024, windowsHide: true },
+    execFile(gitCmd, args, { cwd: root, maxBuffer: 8 * 1024 * 1024, windowsHide: true },
       function (err, stdout, stderr) {
         if (err) { err.gitMessage = String(stderr || err.message).trim(); reject(err); return; }
         resolve(String(stdout || '').trim());
@@ -96,6 +123,51 @@ function readBody(req, limit) {
   });
 }
 
+/* Расхождение с GitHub устраняется без участия автора: издание целиком
+   пересобирается из копии книги, которую присылает редактор, поэтому локальная
+   ветка — это просто способ отправить коммит, а не источник правды. Сервер
+   сам подтягивает актуальный origin и кладёт новый коммит поверх него.
+   Рабочее дерево при этом не сбрасывается: незакоммиченные правки автора
+   (интерфейс, этот же сервер) не теряются. */
+async function syncToOrigin(branch, step) {
+  await git(['fetch', 'origin', branch]);
+  var remote;
+  try { remote = await git(['rev-parse', 'refs/remotes/origin/' + branch]); }
+  catch (e) { return; } /* удалённой ветки ещё нет — подтягивать нечего */
+
+  var local = await git(['rev-parse', 'HEAD']);
+  if (local === remote) return;
+
+  var ahead = Number(await git(['rev-list', '--count', remote + '..HEAD']));
+  var behind = Number(await git(['rev-list', '--count', 'HEAD..' + remote]));
+
+  if (ahead) {
+    var stale = await git(['status', '--porcelain', '--'].concat(trackedPaths()));
+    if (stale) {
+      await git(['checkout', 'HEAD', '--'].concat(trackedPaths())).catch(function () {});
+      step(true, 'Локальные артефакты издания сброшены — они будут собраны заново');
+    }
+    step(true, 'Локальных коммитов сверх GitHub: ' + ahead + ' — переношу их на актуальную версию');
+    try { await git(['rebase', '--autostash', remote]); }
+    catch (e) {
+      await git(['rebase', '--abort']).catch(function () {});
+      throw new Error('Локальные коммиты не сходятся с версией GitHub (' + ahead + ' шт.): ' +
+        (e.gitMessage || e.message) + '\n  Разберите их в папке Books: git rebase ' + remote + ' — затем публикуйте снова.');
+    }
+  }
+
+  if (behind) {
+    step(true, 'С другого компьютера издано свежее (' + behind + ' комм.) — принимаю это автоматически');
+    /* Только HEAD и индекс: незакоммиченные правки автора на диске остаются целыми. */
+    await git(['reset', '--mixed', remote]);
+    /* То, чего на этом компьютере физически нет, берём с GitHub, чтобы до
+       пересборки издание соответствовало опубликованному, а не дыркам. */
+    for (var i = 0; i < PUBLISH_PATHS.length; i++) {
+      await git(['checkout', remote, '--', PUBLISH_PATHS[i]]).catch(function () {});
+    }
+  }
+}
+
 /* Копия из редактора превращается в файл src/: тот же формат, что отдаёт «⤓ Копия книги». */
 function srcJson(payload, keepVersion) {
   var b = payload && payload.book;
@@ -104,35 +176,16 @@ function srcJson(payload, keepVersion) {
     updated: new Date().toISOString(), book: b }, null, 1);
 }
 
-async function publish(payload) {
-  const log = [];
-  const step = function (ok, msg) { log.push({ ok: !!ok, msg: msg }); console.log((ok ? '  ✓ ' : '  ✗ ') + msg); };
+/* Публикация повторяется, если за время сборки на GitHub успело появиться что-то
+   новое: снятый коммит отдаёт правки обратно в рабочее дерево, ветка снова
+   приводится к origin, и издание собирается заново поверх актуальной версии. */
+function isPushRace(err) {
+  return /rejected|non-fast-forward|fetch first|stale info|unable to push/i
+    .test(String((err && (err.gitMessage || err.message)) || ''));
+}
 
-  var ruPayload = payload && payload.ru;
-  var enPayload = payload && payload.en;
-
-  var ruJson, enJson = null;
-  try { ruJson = srcJson(ruPayload, 0); } catch (e) { throw new Error('русская версия: ' + e.message); }
-  if (enPayload) { try { enJson = srcJson(enPayload, 0); } catch (e) { enJson = null; } }
-
-  var branch = await git(['rev-parse', '--abbrev-ref', 'HEAD']);
-  if (branch === 'HEAD') throw new Error('git: отделённая голова — сначала вернитесь на ветку main');
-  step(true, 'Ветка ' + branch);
-
-  /* Правки интерфейса в коммит издания не попадают — предупреждаем, но не мешаем. */
-  var untouched = await git(['status', '--porcelain', '--', 'index.html', 'publish.js', '.github']);
-  if (untouched) step(true, 'Внимание: index.html / publish.js изменены, но не закоммичены — на Pages останется их версия из git');
-
-  /* Издание публикуется поверх актуального origin: иначе push отклонят. */
-  await git(['fetch', 'origin', branch]);
-  var local = await git(['rev-parse', 'HEAD']);
-  var remote = await git(['rev-parse', 'origin/' + branch]).catch(function () { return local; });
-  if (local !== remote) {
-    var behind = await git(['rev-list', '--count', 'HEAD..origin/' + branch]).catch(function () { return '?' });
-    if (behind !== '0') throw new Error('На GitHub есть более новая версия (' + behind + ' комм. впереди). Выполните git pull и повторите.');
-    var ahead = await git(['rev-list', '--count', 'origin/' + branch + '..HEAD']).catch(function () { return '?' });
-    step(true, 'Вместе с изданием уйдёт ещё ' + ahead + ' локальных комм.');
-  }
+async function publishOnce(payload, ruJson, enJson, branch, step) {
+  await syncToOrigin(branch, step);
 
   /* Всегда пишем src/ из payload: publish.js должен собрать издание заново,
      даже если содержание совпадает с прошлым коммитом. */
@@ -153,22 +206,61 @@ async function publish(payload) {
     catch (e) { versions[p[0]] = null; }
   });
 
-  var status = await git(['status', '--porcelain', '--'].concat(PUBLISH_PATHS));
-  if (!status) { step(true, 'Содержимое книги совпадает с опубликованным — публиковать нечего'); return { log: log, committed: false, versions: versions }; }
-  var files = status.split(/\r?\n/).filter(Boolean);
-  step(true, 'Изменено файлов: ' + files.length);
+  var paths = trackedPaths();
+  var status = await git(['status', '--porcelain', '--'].concat(paths));
+  if (!status) { step(true, 'Содержимое книги совпадает с опубликованным — публиковать нечего'); return { committed: false, versions: versions }; }
+  step(true, 'Изменено файлов: ' + status.split(/\r?\n/).filter(Boolean).length);
 
   var msg = 'docs: обновить издание «' + ((payload.ru.book && payload.ru.book.title) || 'книга') + '»';
-  await git(['add', '-A', '--'].concat(PUBLISH_PATHS));
+  await git(['add', '-A', '--'].concat(paths));
   /* Partial commit: в историю уходит только издание, чужие файлы индекса не трогаем. */
-  await git(['commit', '-m', msg, '--'].concat(PUBLISH_PATHS));
+  await git(['commit', '-m', msg, '--'].concat(paths));
   var sha = await git(['rev-parse', '--short', 'HEAD']);
   step(true, 'Коммит ' + sha + ' создан');
 
-  await git(['push', 'origin', 'HEAD:' + branch]);
+  try {
+    await git(['push', 'origin', 'HEAD:' + branch]);
+  } catch (e) {
+    await git(['reset', '--mixed', 'HEAD^']).catch(function () {});
+    throw e;
+  }
   step(true, 'Отправлено в origin/' + branch + ' — GitHub Pages обновится автоматически (1–3 минуты)');
+  return { committed: true, sha: sha, versions: versions };
+}
 
-  return { log: log, committed: true, sha: sha, branch: branch, versions: versions };
+async function publish(payload) {
+  const log = [];
+  const step = function (ok, msg) { log.push({ ok: !!ok, msg: msg }); console.log((ok ? '  ✓ ' : '  ✗ ') + msg); };
+
+  if (!gitCmd) {
+    throw new Error('git не найден. Установите Git for Windows (https://git-scm.com/download/win) ' +
+      'или добавьте git.exe в PATH, затем перезапустите node serve.js.');
+  }
+
+  var ruPayload = payload && payload.ru;
+  var enPayload = payload && payload.en;
+
+  var ruJson, enJson = null;
+  try { ruJson = srcJson(ruPayload, 0); } catch (e) { throw new Error('русская версия: ' + e.message); }
+  if (enPayload) { try { enJson = srcJson(enPayload, 0); } catch (e) { enJson = null; } }
+
+  var branch = await git(['rev-parse', '--abbrev-ref', 'HEAD']);
+  if (branch === 'HEAD') throw new Error('git: отделённая голова — сначала вернитесь на ветку main');
+  step(true, 'Ветка ' + branch);
+
+  /* Правки интерфейса в коммит издания не попадают — предупреждаем, но не мешаем. */
+  var untouched = await git(['status', '--porcelain', '--', 'index.html', 'publish.js', '.github']);
+  if (untouched) step(true, 'Внимание: index.html / publish.js изменены, но не закоммичены — на Pages останется их версия из git');
+
+  var out = null;
+  for (var attempt = 0; ; attempt++) {
+    try { out = await publishOnce(payload, ruJson, enJson, branch, step); break; }
+    catch (e) {
+      if (!isPushRace(e) || attempt >= 2) throw e;
+      step(true, 'Пока отправляли, на GitHub появилась другая версия — повторяю публикацию');
+    }
+  }
+  return { log: log, branch: branch, committed: out.committed, sha: out.sha, versions: out.versions };
 }
 
 function json(res, code, obj) {
@@ -203,8 +295,9 @@ http.createServer(function (req, res) {
     if (!localReq) { json(res, 403, { error: 'публикация доступна только с этой машины' }); return; }
 
     if (req.url.indexOf('/api/publish-status') === 0) {
-      json(res, 200, { enabled: CAN_PUBLISH, reason: CAN_PUBLISH ? '' :
-        (publishOn ? 'предпросмотр собранного издания — публикация отключена' : 'публикация отключена ключом --no-publish') });
+      json(res, 200, { enabled: CAN_PUBLISH && !!gitCmd, reason: !gitCmd ? 'git не найден — установите Git for Windows и перезапустите сервер' :
+        (CAN_PUBLISH ? '' :
+        (publishOn ? 'предпросмотр собранного издания — публикация отключена' : 'публикация отключена ключом --no-publish')) });
       return;
     }
     if (req.url.indexOf('/api/publish') === 0 && req.method === 'POST') {
